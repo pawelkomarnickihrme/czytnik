@@ -13,7 +13,10 @@ const HEADING_TAGS = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
 const SKIP_TAGS = new Set(['script', 'style', 'head', 'title', 'svg', 'math']);
 const OPS_NS = 'http://www.idpf.org/2007/ops';
 
-export async function parseEpub(file: Blob): Promise<Book> {
+type Manifest = Map<string, { href: string; mediaType: string; properties: string }>;
+type Package = { zip: JSZip; opf: Document; opfPath: string; manifest: Manifest };
+
+async function openPackage(file: Blob): Promise<Package> {
   let zip: JSZip;
   try {
     zip = await JSZip.loadAsync(file);
@@ -26,11 +29,7 @@ export async function parseEpub(file: Blob): Promise<Book> {
   if (!opfPath) throw new BookError('Brak pliku OPF w META-INF/container.xml.');
   const opf = await readXml(zip, opfPath);
 
-  const title = byTag(opf, 'title')[0]?.textContent?.trim() || 'Bez tytułu';
-  const author = byTag(opf, 'creator')[0]?.textContent?.trim() || null;
-  const language = byTag(opf, 'language')[0]?.textContent?.trim() || null;
-
-  const manifest = new Map<string, { href: string; mediaType: string; properties: string }>();
+  const manifest: Manifest = new Map();
   for (const item of byTag(opf, 'item')) {
     const id = item.getAttribute('id');
     const href = item.getAttribute('href');
@@ -41,6 +40,16 @@ export async function parseEpub(file: Blob): Promise<Book> {
       properties: item.getAttribute('properties') ?? '',
     });
   }
+  return { zip, opf, opfPath, manifest };
+}
+
+export async function parseEpub(file: Blob): Promise<Book> {
+  const pkg = await openPackage(file);
+  const { zip, opf, manifest } = pkg;
+
+  const title = byTag(opf, 'title')[0]?.textContent?.trim() || 'Bez tytułu';
+  const author = byTag(opf, 'creator')[0]?.textContent?.trim() || null;
+  const language = byTag(opf, 'language')[0]?.textContent?.trim() || null;
 
   const spinePaths = byTag(opf, 'itemref')
     .map((ref) => manifest.get(ref.getAttribute('idref') ?? '')?.href)
@@ -61,13 +70,105 @@ export async function parseEpub(file: Blob): Promise<Book> {
   return { title, author, language, chapters };
 }
 
+// ---------- okładka ----------
+
+export type Cover = {
+  /** Pomniejszona okładka jako data URL (JPEG) — mieści się w metadanych biblioteki. */
+  src: string;
+  /** Średni kolor okładki — z niego barwimy grzbiet na półce. */
+  color: string;
+};
+
+const COVER_WIDTH = 360;
+
+/** Wyciąga okładkę z EPUB-a i pomniejsza ją; null, gdy książka jej nie ma albo obrazka nie da się odczytać. */
+export async function extractCover(file: Blob): Promise<Cover | null> {
+  try {
+    const pkg = await openPackage(file);
+    const path = await findCoverPath(pkg);
+    const data = path && (await pkg.zip.file(path)?.async('blob'));
+    return data ? await makeCover(data) : null;
+  } catch (e) {
+    console.warn('[cover]', e);
+    return null;
+  }
+}
+
+async function findCoverPath({ zip, opf, manifest }: Package): Promise<string | null> {
+  const items = [...manifest.entries()];
+  const isImage = (m: { mediaType: string; href: string }) =>
+    m.mediaType.startsWith('image/') || /\.(jpe?g|png|gif|webp)$/i.test(m.href);
+
+  // EPUB3: properties="cover-image"
+  const epub3 = items.find(([, m]) => m.properties.split(/\s+/).includes('cover-image'));
+  if (epub3) return epub3[1].href;
+
+  // EPUB2: <meta name="cover" content="id-obrazka">
+  const metaCover = byTag(opf, 'meta').find((m) => m.getAttribute('name') === 'cover')?.getAttribute('content');
+  if (metaCover) {
+    const item = manifest.get(metaCover) ?? items.find(([, m]) => m.href.endsWith(metaCover))?.[1];
+    if (item && isImage(item)) return item.href;
+  }
+
+  // <guide><reference type="cover"> albo strona okładki w manifeście — bierzemy pierwszy obrazek z niej.
+  const guideHref = byTag(opf, 'reference').find((r) => r.getAttribute('type') === 'cover')?.getAttribute('href');
+  const pages = [
+    ...(guideHref ? [guideHref] : []),
+    ...items.filter(([id, m]) => /cover/i.test(id + m.href) && /x?html/.test(m.mediaType)).map(([, m]) => m.href),
+  ];
+  for (const raw of pages) {
+    const page = guideHref === raw ? resolveGuide(manifest, raw) : raw;
+    const html = page && (await zip.file(page.split('#')[0])?.async('string'));
+    if (!html) continue;
+    const doc = parseXhtml(html);
+    // Okładka bywa zwykłym <img> albo <image> wewnątrz SVG.
+    const svgImage = byTag(doc, 'image')[0];
+    const img =
+      byTag(doc, 'img')[0]?.getAttribute('src') ??
+      svgImage?.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ??
+      svgImage?.getAttribute('href');
+    if (img) return resolvePath(page, img).split('#')[0];
+  }
+
+  // Ostatnia deska ratunku: obrazek z „cover” w nazwie.
+  const named = items.find(([id, m]) => isImage(m) && /cover/i.test(id + m.href));
+  return named?.[1].href ?? null;
+}
+
+/** href z <guide> jest względny wobec OPF — dopasowujemy go do już rozwiązanych ścieżek manifestu. */
+function resolveGuide(manifest: Manifest, href: string): string | null {
+  const path = href.split('#')[0];
+  return [...manifest.values()].find((m) => m.href === path || m.href.endsWith(`/${path}`))?.href ?? null;
+}
+
+/** Pomniejsza obrazek do rozmiaru półki i wylicza jego średni kolor. */
+export async function makeCover(data: Blob): Promise<Cover | null> {
+  const bitmap = await createImageBitmap(data);
+  try {
+    const scale = Math.min(1, COVER_WIDTH / bitmap.width);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    const ctx = canvas.getContext('2d');
+    if (!ctx || !canvas.width || !canvas.height) return null;
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const src = canvas.toDataURL('image/jpeg', 0.82);
+
+    const px = document.createElement('canvas');
+    px.width = px.height = 1;
+    const pctx = px.getContext('2d')!;
+    pctx.drawImage(canvas, 0, 0, 1, 1);
+    const [r, g, b] = pctx.getImageData(0, 0, 1, 1).data;
+    const color = `#${[r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
+    return { src, color };
+  } finally {
+    bitmap.close();
+  }
+}
+
 // ---------- spis treści ----------
 
-async function readToc(
-  zip: JSZip,
-  opf: Document,
-  manifest: Map<string, { href: string; mediaType: string; properties: string }>,
-): Promise<TocEntry[]> {
+async function readToc(zip: JSZip, opf: Document, manifest: Manifest): Promise<TocEntry[]> {
   // EPUB3: dokument nawigacji
   const nav = [...manifest.values()].find((m) => m.properties.split(/\s+/).includes('nav'));
   if (nav) {

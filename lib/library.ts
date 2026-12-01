@@ -1,5 +1,6 @@
 // Lokalna biblioteka w IndexedDB: wczytane książki, wyniki AI i miejsce, w którym czytelnik skończył.
 import type { Book } from './book';
+import type { Cover } from './epub';
 import type { LanguageCode, ModelId, Task } from './models';
 
 export type AiResult = { task: Task; lang: LanguageCode; model: ModelId; text: string };
@@ -21,6 +22,8 @@ export type BookMeta = {
   addedAt: number;
   openedAt: number;
   position: ReadingPosition | null;
+  /** Pomniejszona okładka; null — książka jej nie ma, brak pola — jeszcze nie sprawdzaliśmy (zapis sprzed okładek). */
+  cover?: Cover | null;
 };
 
 export type StoredBook = { meta: BookMeta; book: Book; results: Map<string, ChapterResults> };
@@ -94,8 +97,8 @@ export async function listBooks(): Promise<BookMeta[]> {
   return books.sort((a, b) => b.openedAt - a.openedAt);
 }
 
-/** Zapisuje (lub odświeża) treść książki, zachowując datę dodania i pozycję czytania. */
-export async function saveBook(id: string, book: Book): Promise<BookMeta> {
+/** Zapisuje (lub odświeża) treść książki, zachowując datę dodania, pozycję czytania i — gdy nie podano nowej — okładkę. */
+export async function saveBook(id: string, book: Book, cover?: Cover | null): Promise<BookMeta> {
   const now = Date.now();
   let meta!: BookMeta;
   await transact([BOOKS, CONTENTS], 'readwrite', (tx) => {
@@ -111,6 +114,7 @@ export async function saveBook(id: string, book: Book): Promise<BookMeta> {
         addedAt: prev?.addedAt ?? now,
         openedAt: now,
         position,
+        cover: cover !== undefined ? cover : prev?.cover,
       };
       books.put(meta);
     };
@@ -153,6 +157,16 @@ export async function savePosition(id: string, position: ReadingPosition): Promi
     books.get(id).onsuccess = (e) => {
       const meta = (e.target as IDBRequest<BookMeta | undefined>).result;
       if (meta) books.put({ ...meta, position });
+    };
+  });
+}
+
+export async function saveCover(id: string, cover: Cover | null): Promise<void> {
+  await transact([BOOKS], 'readwrite', (tx) => {
+    const books = tx.objectStore(BOOKS);
+    books.get(id).onsuccess = (e) => {
+      const meta = (e.target as IDBRequest<BookMeta | undefined>).result;
+      if (meta) books.put({ ...meta, cover });
     };
   });
 }

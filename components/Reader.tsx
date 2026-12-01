@@ -25,6 +25,7 @@ import {
   listBooks,
   loadBook,
   saveBook,
+  saveCover,
   savePosition,
   saveResult,
   type ChapterResults,
@@ -41,6 +42,8 @@ import {
   type ModelId,
   type Task,
 } from '@/lib/models';
+import { lookupCover } from '@/lib/cover-lookup';
+import { extractCover, type Cover } from '@/lib/epub';
 import { ACCEPT, parseBook } from '@/lib/parse';
 
 const FONT_SIZES = [16, 17, 18, 19, 20, 22, 24, 27];
@@ -76,6 +79,7 @@ export function Reader() {
   // Tryb skupienia chowa całe „chrome” aplikacji — zostaje tylko treść rozdziału.
   const [focus, setFocus] = useState(false);
   const [bookId, setBookId] = useState<string | null>(null);
+  const [bookCover, setBookCover] = useState<Cover | null>(null);
   const [library, setLibrary] = useState<BookMeta[]>([]);
   // Oryginalne pliki w Vercel Blob — ta sama biblioteka na każdym urządzeniu. null = jeszcze nie wiemy.
   const [cloudBooks, setCloudBooks] = useState<CloudBook[] | null>(null);
@@ -199,6 +203,31 @@ export function Reader() {
     })();
   }, [library, cloudBooks, userId]);
 
+  // Okładki dla książek, które jej jeszcze nie mają: z oryginału w chmurze, a gdy go nie ma — z katalogu.
+  // Każdą książkę sprawdzamy raz (lista w localStorage), żeby nie pytać katalogu przy każdym wejściu.
+  useEffect(() => {
+    if (!libraryReady || (userId && !cloudBooks)) return;
+    const tried = new Set(readSetting<string[]>('czytnik:coverTried', []));
+    const missing = library.filter((m) => m.cover == null && !tried.has(m.id));
+    if (!missing.length) return;
+    for (const m of missing) tried.add(m.id);
+    writeSetting('czytnik:coverTried', [...tried]);
+    (async () => {
+      for (const m of missing) {
+        try {
+          const remote = cloudBooks?.find((b) => b.id === m.id && b.hasFile);
+          const own = remote ? await extractCover(await downloadCloudFile(remote)) : null;
+          const cover = own ?? (await lookupCover(m.title, m.author));
+          if (!cover) continue;
+          await saveCover(m.id, cover);
+          setLibrary((prev) => prev.map((b) => (b.id === m.id ? { ...b, cover } : b)));
+        } catch (e) {
+          console.error('[cover]', e);
+        }
+      }
+    })();
+  }, [library, cloudBooks, libraryReady, userId]);
+
   /** Dociąga z chmury wyniki AI, których nie ma lokalnie, i pozycję — jeśli zapisano ją po ostatnim otwarciu na tym urządzeniu. */
   const pullFromCloud = async (remote: CloudBook, localOpenedAt: number) => {
     const writes: Promise<unknown>[] = [];
@@ -214,7 +243,14 @@ export function Reader() {
     await Promise.all(writes);
   };
 
-  const show = (id: string, next: Book, position: ReadingPosition | null, stored: Map<string, ChapterResults>) => {
+  const show = (
+    id: string,
+    next: Book,
+    position: ReadingPosition | null,
+    stored: Map<string, ChapterResults>,
+    cover: Cover | null,
+  ) => {
+    setBookCover(cover);
     const start = position && next.chapters.some((c) => c.id === position.chapterId) ? position : null;
     setBookId(id);
     setBook(next);
@@ -231,12 +267,13 @@ export function Reader() {
     setLoading(true);
     setError(null);
     try {
-      const parsed = await parseBook(file);
-      const id = await bookIdFor(file);
+      const [parsed, id, own] = await Promise.all([parseBook(file), bookIdFor(file), extractCover(file)]);
+      // Plik bez okładki: szukamy jej w katalogu po tytule i autorze.
+      const cover = own ?? (await lookupCover(parsed.title, parsed.author));
       const remote = cloudBooks?.find((b) => b.id === id);
       const openedBefore = library.find((m) => m.id === id)?.openedAt ?? 0;
       // Zapis jest „best effort” — bez IndexedDB (np. tryb prywatny) czytnik nadal działa, tylko nic nie pamięta.
-      const stored = await saveBook(id, parsed)
+      const stored = await saveBook(id, parsed, cover)
         .then(async () => {
           if (remote) await pullFromCloud(remote, openedBefore).catch((e) => console.error('[cloud]', e));
           return loadBook(id);
@@ -245,7 +282,7 @@ export function Reader() {
           console.error('[library]', e);
           return null;
         });
-      show(id, parsed, stored?.meta.position ?? null, stored?.results ?? new Map());
+      show(id, parsed, stored?.meta.position ?? null, stored?.results ?? new Map(), stored?.meta.cover ?? cover);
       if (!remote && userId) {
         synced.current.add(id);
         const meta: CloudMeta = {
@@ -300,7 +337,7 @@ export function Reader() {
       if (remote) await pullFromCloud(remote, local?.openedAt ?? 0).catch((e) => console.error('[cloud]', e));
       const stored = await loadBook(id);
       if (!stored) throw new Error('missing');
-      show(id, stored.book, stored.meta.position, stored.results);
+      show(id, stored.book, stored.meta.position, stored.results, stored.meta.cover ?? null);
     } catch (e) {
       console.error('[library]', e);
       opening.current = null;
@@ -498,7 +535,7 @@ export function Reader() {
           </div>
         )}
         <label className={`${book ? '' : 'ml-auto'} ${headerButton} cursor-pointer`}>
-          {book ? 'Otwórz inną' : 'Otwórz plik'}
+          {book ? 'Otwórz inną' : 'Dodaj książkę'}
           <input
             type="file"
             accept={ACCEPT}
@@ -528,31 +565,43 @@ export function Reader() {
       )}
 
       {!book ? (
-        <main className="flex flex-1 flex-col items-center gap-8 overflow-y-auto p-6 [&>:first-child]:mt-auto [&>:last-child]:mb-auto">
-          <label
-            className={`flex w-full max-w-lg cursor-pointer flex-col items-center gap-3 rounded-2xl border-2 border-dashed px-8 py-16 text-center transition-colors ${
-              dragging ? 'border-amber-500 bg-amber-50 dark:bg-amber-950/30' : 'border-stone-300 dark:border-stone-700'
-            }`}
-          >
-            <span className="font-serif text-2xl">{loading ? 'Wczytywanie książki…' : 'Upuść tutaj plik EPUB'}</span>
-            <span className="text-sm text-stone-500">
-              albo kliknij, aby wybrać. Książka jest czytana w przeglądarce — do modelu AI trafia tylko wybrany
-              rozdział.
-            </span>
-            <input
-              type="file"
-              accept={ACCEPT}
-              className="sr-only"
-              onChange={(e) => openFile(e.target.files?.[0])}
-            />
-          </label>
-          <Library books={entries} onOpen={openStored} onDelete={removeStored} />
-          {authLoaded && !userId && (
-            <p className="max-w-lg text-center text-sm text-stone-500">
-              Zaloguj się, żeby mieć swoje książki, pozycję czytania i streszczenia na każdym urządzeniu oraz korzystać z AI.
-            </p>
+        <main className="flex flex-1 flex-col items-center overflow-y-auto pb-10">
+          <Library
+            books={entries}
+            ready={libraryReady && !loading}
+            onOpen={openStored}
+            onDelete={removeStored}
+            empty={
+              <>
+                <p className="font-serif text-3xl leading-tight font-semibold text-balance sm:text-4xl">
+                  Ta półka czeka na pierwszą książkę
+                </p>
+                <p className="max-w-md pt-3 text-[15px] leading-relaxed opacity-75">
+                  Przeciągnij tu plik EPUB albo wybierz go z dysku. Książka otwiera się w przeglądarce, a do modelu AI
+                  trafia tylko rozdział, który każesz streścić lub przetłumaczyć.
+                </p>
+                <label className="mt-6 cursor-pointer rounded-full bg-amber-500 px-6 py-2.5 text-sm font-semibold text-stone-950 transition-colors hover:bg-amber-400 has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-amber-300">
+                  Wybierz plik EPUB
+                  <input type="file" accept={ACCEPT} className="sr-only" onChange={(e) => openFile(e.target.files?.[0])} />
+                </label>
+              </>
+            }
+          />
+          <div className="flex max-w-xl flex-col items-center gap-2 px-6 pt-10 text-center text-sm text-stone-500">
+            {loading && <p className="font-medium text-stone-800 dark:text-stone-200">Wczytywanie książki…</p>}
+            {entries.length > 0 && <p>Żeby dodać kolejną książkę, przeciągnij plik EPUB w dowolne miejsce strony.</p>}
+            {authLoaded && !userId && (
+              <p>Po zalogowaniu książki, miejsce, w którym skończyłeś, i streszczenia będą na każdym urządzeniu.</p>
+            )}
+            {syncNote && <p>{syncNote}</p>}
+          </div>
+          {dragging && (
+            <div className="pointer-events-none fixed inset-0 z-50 grid place-items-center bg-stone-950/70 p-6 backdrop-blur-sm">
+              <p className="rounded-3xl border-2 border-dashed border-amber-400 px-10 py-14 text-center font-serif text-3xl font-semibold text-stone-50">
+                Upuść, żeby postawić książkę na półce
+              </p>
+            </div>
           )}
-          {syncNote && <p className="max-w-lg text-center text-sm text-stone-500">{syncNote}</p>}
         </main>
       ) : (
         <div
@@ -560,6 +609,18 @@ export function Reader() {
           style={{ '--reading-size': `${fontSize}px` } as React.CSSProperties}
         >
           <aside hidden={!showToc || focus} className="max-h-56 shrink-0 overflow-y-auto border-b border-stone-200 p-2 md:max-h-none md:w-72 md:border-r md:border-b-0 dark:border-stone-800">
+            {bookCover && (
+              <div className="hidden px-3 pt-3 pb-5 md:block">
+                {/* eslint-disable-next-line @next/next/no-img-element -- data URL z IndexedDB */}
+                <img
+                  src={bookCover.src}
+                  alt={`Okładka: ${book.title}`}
+                  className="w-32 rounded-[2px_5px_5px_2px] shadow-[-6px_10px_22px_-8px_rgb(0_0_0/0.45)]"
+                />
+                <p className="pt-4 font-serif leading-snug font-semibold text-balance">{book.title}</p>
+                {book.author && <p className="pt-0.5 text-sm text-stone-500">{book.author}</p>}
+              </div>
+            )}
             <p className="px-3 pt-1 pb-2 text-xs font-medium tracking-wide text-stone-500 uppercase">
               Rozdziały ({book.chapters.length})
             </p>
